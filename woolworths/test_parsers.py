@@ -69,7 +69,7 @@ def test_resolve_products():
     assert refs.resolve_products("888140, https://www.woolworths.com.au/shop/productdetails/263669/x,888140") == [
         "888140", "263669"]
     with pytest.raises(ValueError):
-        refs.resolve_products(",".join(str(n) for n in range(1, 23)))
+        refs.resolve_products(",".join(str(n) for n in range(1, 102)))
 
 
 @pytest.mark.parametrize("value, expected", [
@@ -359,3 +359,38 @@ def test_stock_suburbs_pickup():
     point = P.pickup_location(fx("pickup_locations")[0])
     assert point["id"] == 11524222 and point["store_id"] == "1449" and point["fulfilment_method"] == "DriveUp"
     assert point["address"]["postcode"] == "2009"
+
+
+# ---- mobile in-store aisle (woolworths/mobile.py) ---------------------------
+
+def test_in_store_location_from_mobile_tile():
+    tile = {
+        "productId": 4504673,
+        "productName": {"name": "Colgate Toothpaste"},
+        "inStoreInfo": {"location": {
+            "displayInfo": {"locationText": "Aisle 9", "isInactive": False},
+            "details": {"x": 123.5, "y": 456.0, "z": 0.0, "aisleSide": "Left",
+                        "location": "Health & Beauty", "aisleNumber": 9, "bayNumber": 3,
+                        "bayNumberAlternate": None, "floorNumber": 1},
+            "aisleSortOrder": 12}},
+    }
+    loc = P.in_store_location(tile)
+    assert loc["aisle"] == "9" and loc["aisle_side"] == "Left" and loc["bay"] == "3"
+    assert loc["floor"] == "1" and loc["section"] == "Health & Beauty"
+    assert loc["location_text"] == "Aisle 9"
+    assert loc["map_pin"] == {"x": 123.5, "y": 456.0, "z": 0.0}
+
+
+def test_in_store_location_absent_or_unmapped():
+    assert P.in_store_location(None) is None
+    assert P.in_store_location({"productId": 1}) is None
+    assert P.in_store_location({"productId": 1, "inStoreInfo": {"location": {}}}) is None
+
+
+def test_details_bulk_schema_optional_store():
+    data, err = load_query(S.DetailsSchema, {"product": "4504673", "store": "1139"})
+    assert err is None and data["product"] == "4504673" and data["store"] == "1139"
+    data, err = load_query(S.DetailsSchema, {"product": "4504673"})
+    assert err is None and data["store"] is None
+    data, err = load_query(S.BulkSchema, {"products": "4504673,329607", "store": "1139"})
+    assert err is None and data["store"] == "1139"

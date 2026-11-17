@@ -5,9 +5,13 @@ autocomplete, all from the storefront's own JSON API (fetch.py).
 Listings are 36 per page: the upstream cap ("Page size should not be greater
 than the limit: 36"). Every listing is enriched with ratings in one extra
 GraphQL call, because the tiles themselves always carry a zeroed rating."""
+import config
+
+from woolworths import mobile
 from woolworths import parsers as P
 from woolworths import refs
 from woolworths import shared
+from woolworths import store_map
 from woolworths.fetch import WoolworthsNotFound, graphql, run_parallel, soft, ui, ui_post
 
 PAGE_SIZE = 36
@@ -100,9 +104,41 @@ def _rating(product):
     return P.rating((data.get("product") or {}).get("rating"))
 
 
-def details(product):
+def _attach_in_store_location(product, store, unpin=False):
+    """Best-effort: fill `product['in_store_location']` with the physical aisle
+    + map pin for `store` from the mobile app API (woolworths/mobile.py). Never
+    raises — a mobile/anti-bot failure leaves the website response untouched.
+    `in_store_location` is None when the product is not ranged / not aisle-mapped
+    at that store; the key is omitted only when there is no stockcode to look up."""
+    if not config.WOOLWORTHS_MOBILE_AISLE_ENABLED:
+        return          # opt-out switch (on by default; live-validated 2026-11-06)
+    code = product.get("id")
+    if not code:
+        return
+    term = product.get("name") or str(code)
+    try:
+        tile = mobile.aisle_tile(code, term, store)
+    except Exception:
+        tile = None
+    loc = P.in_store_location(tile) if tile else None
+    if loc and loc.get("map_pin"):
+        # the floor plan with this product pinned, rendered once + cached in S3 (store_map.py).
+        pin = loc["map_pin"]
+        label = loc.get("location_text") or (("Aisle " + loc["aisle"]) if loc.get("aisle") else None)
+        # unpin (the `unpin_images` flag): the bare plan + map_pin_pixel/ratio for client-side pinning
+        info = store_map.map_info(store, code, pin.get("x"), pin.get("y"), label=label,
+                                  floor=loc.get("floor"), pinned=not unpin)
+        if info:
+            loc.update(info)
+    product["in_store_location"] = loc
+
+
+def details(product, store=None, unpin_images=False):
     detail, rating = run_parallel([lambda: _detail_raw(product), lambda: _rating(product)])
-    return {"product": P.product_details(detail, rating)}
+    out = {"product": P.product_details(detail, rating)}
+    if store:
+        _attach_in_store_location(out["product"], store, unpin=bool(unpin_images))
+    return out
 
 
 def nutrition(product):
@@ -118,13 +154,19 @@ def nutrition(product):
     }
 
 
-def bulk(products):
-    """Up to 20 products by stockcode in one upstream call. Unknown
-    stockcodes are reported under `not_found`."""
+def bulk(products, store=None, unpin_images=False):
+    """Up to 100 products by stockcode in one upstream call. Unknown
+    stockcodes are reported under `not_found`. With `store`, each found product
+    gets `in_store_location` (physical aisle + map pin) for that store, fetched
+    best-effort from the mobile app API — one search per product, so it is
+    slower than the plain bulk tile call."""
     rows, ratings = run_parallel([lambda: ui("/products/" + ",".join(products)) or [],
                                   lambda: shared.ratings(products)])
     found = P.products(rows if isinstance(rows, list) else [], ratings)
     found_ids = {str(p["id"]) for p in found}
+    if store and found:
+        run_parallel([(lambda prod: lambda: _attach_in_store_location(prod, store, unpin=bool(unpin_images)))(p)
+                      for p in found])
     return {
         "count": len(found),
         "not_found": [P.to_int(code) for code in products if code not in found_ids],

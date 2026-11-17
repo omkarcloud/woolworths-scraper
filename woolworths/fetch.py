@@ -23,14 +23,26 @@ the storefront shows comes from its own JSON API on the same host:
     from this endpoint, and so do we. Introspection is disabled.
 
 A session GETs the homepage once before its first API call so it carries the
-Akamai cookies (_abck, bm_sz) the way a browser tab would.
+Akamai cookies (_abck, bm_sz) the way a browser tab would. Sessions live in
+a process-wide identity_pool.Pool in exclusive mode (since 2026-11-09): a
+request borrows one for ONE call and hands it back, so the next request on
+any of the pod's 64 threads (and the fan-out workers) reuses that warm-up
+(before, each thread kept a session and warmed it per thread). A retryable
+failure marks the session dead (retired on give-back); a session is also
+retired after WOOLWORTHS_SESSION_USES calls or WOOLWORTHS_SESSION_MAX_AGE
+seconds.
 
 Blocks: none seen. If the pod's egress ever starts answering 403/429 (or
-HTML where JSON is expected), a worker moves its session to a sticky
-residential exit (config.woolworths_fallback_proxy(),
-config.WOOLWORTHS_FALLBACK_PROXY_COUNTRY) for
-config.WOOLWORTHS_BLOCK_COOLDOWN seconds, the same shape as the kick
-transport.
+HTML where JSON is expected), new sessions ride the fallback exit
+(config.woolworths_fallback_proxy(), config.WOOLWORTHS_FALLBACK_PROXY_COUNTRY)
+for config.WOOLWORTHS_BLOCK_COOLDOWN seconds, the same shape as the kick
+transport. That exit is the US gateway exit since 2026-11-11 (it was an AU
+residential exit; evidence in config.py's Woolworths block): a homepage-warmed
+gateway session answers every surface, and from the US gateway the catalogue
+is the variant the pod's own IP gets (an Australian address gets another one,
+with 14-digit case barcodes). While sessions ride the gateway, a call's last
+retry rides config.woolworths_last_retry_proxy() (the AU residential exit) on
+a session of its own.
 
 Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   WoolworthsUpstreamError  transport failure / 5xx              — retryable
@@ -47,7 +59,10 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import egress
+import identity_pool
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
+from scraper_utils import debug, fanout
 
 SITE = "https://www.woolworths.com.au"
 UI = SITE + "/apis/ui"
@@ -61,13 +76,13 @@ FANOUT_WORKERS = 6
 
 HEADERS = {
     "accept": "application/json, text/plain, */*",
-    "accept-language": "en-AU,en;q=0.9",
+    "accept-language": egress.site_accept_language("woolworths"),
     "referer": SITE + "/",
     "origin": SITE,
 }
 PAGE_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "accept-language": "en-AU,en;q=0.9",
+    "accept-language": egress.site_accept_language("woolworths"),
     "upgrade-insecure-requests": "1",
 }
 
@@ -88,10 +103,10 @@ class WoolworthsNotFound(NotFound):
     """Entity / page does not exist — never retried."""
 
 
-# ---- sessions ------------------------------------------------------------------
-# One curl session per worker thread. Direct egress by default; after a block
-# the thread's sessions go through a sticky residential exit for a cooldown.
-_local = threading.local()
+# ---- pooled sessions -----------------------------------------------------------
+# Direct egress by default; after a block new sessions go through a sticky
+# residential exit for a cooldown. A session owns ONE curl handle, so the pool
+# lends it to one request at a time; threads take turns on it.
 _fallback_until = 0.0
 _fallback_lock = threading.Lock()
 
@@ -105,16 +120,30 @@ def _proxy_for_new_session():
     return None
 
 
-def _session():
-    sess = getattr(_local, "session", None)
-    if sess is None:
-        from curl_cffi import requests as curl_requests
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        proxy = _proxy_for_new_session()
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
-        _warm(sess)
-        _local.session = sess
+class _Session(identity_pool.Identity):
+    """One curl session on one exit, warmed on the homepage by the mint."""
+
+    def __init__(self, proxy):
+        super().__init__(exit=proxy)
+        # None (direct), a proxy URL, or "gateway" / "gateway:au" (an exit_gateway.Session:
+        # the same get / post surface, the homepage cookies kept in its own jar)
+        self.curl = egress.new_session(proxy, impersonate=IMPERSONATE, use_thread_local_curl=False)
+        self.closed = False
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.curl.close()
+        except Exception:
+            pass
+
+
+def _mint(key, hint=None):
+    """The pool's mint: a session on the tier of the moment, warmed once."""
+    sess = _Session(_proxy_for_new_session())
+    _warm(sess)
     return sess
 
 
@@ -122,19 +151,30 @@ def _warm(sess):
     """One homepage GET so the session carries Akamai's cookies. Best
     effort: the API call that follows classifies a real block."""
     try:
-        sess.get(SITE + "/", headers=PAGE_HEADERS, timeout=PAGE_TIMEOUT, allow_redirects=True)
+        sess.curl.get(SITE + "/", headers=PAGE_HEADERS, timeout=PAGE_TIMEOUT, allow_redirects=True)
     except Exception:
         pass
 
 
-def _drop_session():
-    sess = getattr(_local, "session", None)
-    _local.session = None
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+_sessions = identity_pool.Pool(
+    "woolworths", _mint, mode="exclusive",
+    budget=lambda: config.WOOLWORTHS_SESSION_USES,
+    max_age=lambda: config.WOOLWORTHS_SESSION_MAX_AGE,
+    on_retire=lambda ident, reason: ident.close())
+
+
+def _on_session(fn):
+    """fn(sess) on a borrowed session. A retryable failure (a block, a
+    transport error, HTML where JSON was expected) marks it dead, so it is
+    retired on give-back and the retry rides a fresh session / exit."""
+    sess = _sessions.borrow()
+    try:
+        return fn(sess)
+    except WoolworthsUpstreamError:
+        sess.dead = True
+        raise
+    finally:
+        _sessions.give_back(sess)
 
 
 def _note_block():
@@ -147,14 +187,7 @@ def _note_block():
 
 
 def dump_debug(name, text):
-    dbg = os.environ.get("WOOLWORTHS_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w", encoding="utf-8") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("WOOLWORTHS_DEBUG_DIR", name, text, encoding="utf-8")
 
 
 # ---- requests --------------------------------------------------------------------
@@ -214,14 +247,41 @@ def _json_of(resp, label):
         raise WoolworthsUpstreamError(f"could not parse JSON from {label}")
 
 
+def _last_retry_exit():
+    """The exit of a call's LAST retry while new sessions ride the gateway
+    exit: config.woolworths_last_retry_proxy() (the AU residential exit
+    that was the block fallback before 2026-11-11), so a gateway the site
+    refuses still gets one try on the old exit. None on every other exit
+    (direct and proxy sessions retry as they always did)."""
+    if not config.gateway_exit(_proxy_for_new_session()):
+        return None
+    return config.woolworths_last_retry_proxy()
+
+
+def _on_own_session(fn, proxy):
+    """fn(sess) on a warmed session of its own on `proxy`, outside the pool
+    (whose sessions ride the exit of the moment)."""
+    sess = _Session(proxy)
+    try:
+        _warm(sess)
+        return fn(sess)
+    finally:
+        sess.close()
+
+
 def _retrying(fn):
+    """fn(sess) on a borrowed session, config.MAX_RETRIES times; the failed
+    call already retired its session (_on_session). The last retry of a
+    call on the gateway exit rides _last_retry_exit()."""
     last = None
     for attempt in range(1, config.MAX_RETRIES + 1):
+        last_exit = _last_retry_exit() if 1 < attempt == config.MAX_RETRIES else None
         try:
-            return fn()
+            if last_exit:
+                return _on_own_session(fn, last_exit)
+            return _on_session(fn)
         except WoolworthsUpstreamError as e:      # includes WoolworthsBlocked
             last = e
-            _drop_session()
         if attempt < config.MAX_RETRIES:
             time.sleep(config.RETRY_BACKOFF * attempt)
     raise last
@@ -236,11 +296,10 @@ def get_json(url, params=None, *, label=None):
     label = label or _label(url)
     query = {k: v for k, v in (params or {}).items() if v is not None}
 
-    def once():
-        sess = _session()
+    def once(sess):
         try:
-            resp = sess.get(url, params=query or None, headers=HEADERS, timeout=TIMEOUT,
-                            allow_redirects=True)
+            resp = sess.curl.get(url, params=query or None, headers=HEADERS, timeout=TIMEOUT,
+                                 allow_redirects=True)
         except Exception as e:
             raise WoolworthsUpstreamError(f"request failed: {type(e).__name__}: {e}")
         _classify(resp, label)
@@ -253,10 +312,9 @@ def post_json(url, body, *, label=None):
     """POST a JSON body to one JSON endpoint."""
     label = label or _label(url)
 
-    def once():
-        sess = _session()
+    def once(sess):
         try:
-            resp = sess.post(url, json=body, headers=HEADERS, timeout=TIMEOUT, allow_redirects=True)
+            resp = sess.curl.post(url, json=body, headers=HEADERS, timeout=TIMEOUT, allow_redirects=True)
         except Exception as e:
             raise WoolworthsUpstreamError(f"request failed: {type(e).__name__}: {e}")
         _classify(resp, label)
@@ -299,30 +357,20 @@ def _graphql_error(body):
 
 # ---- fan-out ------------------------------------------------------------------------
 
-# Long-lived workers: a session is per thread and warms on the homepage, so
-# a pool per call would re-download the homepage on every fan-out.
+# Long-lived workers (sessions are pooled process-wide, so the workers share
+# the request threads' warmed sessions; the executor just avoids a thread
+# pool per call).
 _fanout = ThreadPoolExecutor(max_workers=FANOUT_WORKERS * 4, thread_name_prefix="woolworths-fanout")
 
 
 def run_parallel(fns):
-    if not fns:
-        return []
-    if len(fns) == 1:
-        return [fns[0]()]
-    futures = [_fanout.submit(fn) for fn in fns[1:]]
-    first = fns[0]()
-    return [first] + [f.result() for f in futures]
+    return fanout.on_pool_caller_first(_fanout, fns)
 
 
 def soft(fn, default=None):
     """Wrap an optional lookup (ratings on a listing): any upstream failure
     yields `default` instead of failing the endpoint."""
-    def run():
-        try:
-            return fn()
-        except (UpstreamError, BadRequest, NotFound):
-            return default
-    return run
+    return fanout.soft(fn, default, (UpstreamError, BadRequest, NotFound))
 
 
 if __name__ == "__main__":

@@ -36,3 +36,5 @@ STORES_CACHE = timedelta(minutes=30)
 STORE_CACHE = timedelta(minutes=30)
 PICKUP_CACHE = timedelta(days=1)
 LOCATIONS_CACHE = timedelta(days=30)
+
+STORE_MAP_CACHE = timedelta(hours=1)  # floor_plan_image_url is signed for 6 h from issue -> >= 5 h left when served

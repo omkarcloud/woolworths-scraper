@@ -42,11 +42,13 @@ Deliberately dropped as noise:
     (only the true ones are listed, under `features`).
 """
 import html
-import json
+import fastjson
 import re
 from datetime import datetime, timezone
 
 from woolworths import refs
+from scraper_utils.values import bool_or_none, num as to_float, to_int
+from scraper_utils.text import stripped as text
 
 CURRENCY = "AUD"
 
@@ -62,38 +64,7 @@ _DAYS = {"mon": "monday", "tue": "tuesday", "wed": "wednesday", "thu": "thursday
 
 
 # ---- value helpers ------------------------------------------------------------
-# (kept local so the package stands alone, like the other site packages)
-
-def to_int(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        return int(value) if value not in (None, "") else None
-    except (TypeError, ValueError):
-        try:
-            return int(float(value))
-        except (TypeError, ValueError):
-            return None
-
-
-def to_float(value):
-    if isinstance(value, bool):
-        return None
-    try:
-        return float(value) if value not in (None, "") else None
-    except (TypeError, ValueError):
-        return None
-
-
-def text(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    return value or None
-
-
-def bool_or_none(value):
-    return value if isinstance(value, bool) else None
+# (the generic ones come from scraper_utils; the rest are the site's own)
 
 
 def flag(value):
@@ -150,7 +121,7 @@ def json_value(value):
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        return json.loads(value)
+        return fastjson.loads(value)
     except ValueError:
         return None
 
@@ -755,6 +726,43 @@ def _primary_category(detail):
     if not raw:
         return None
     return {"department": text(raw.get("Department")), "aisle": text(raw.get("Aisle"))}
+
+
+def in_store_location(tile):
+    """A mobile `ProductTile` -> its physical in-store aisle for the selected
+    store, from `inStoreInfo.location` (woolworths/mobile.py). `aisle` is the
+    aisle number, `location_text` the shelf-ready label ("Aisle 9"), `map_pin`
+    the x/y(/z) floor-plan coordinate. None when the tile carries no location
+    (product not ranged / store not aisle-mapped)."""
+    if not isinstance(tile, dict):
+        return None
+    info = tile.get("inStoreInfo") if isinstance(tile.get("inStoreInfo"), dict) else {}
+    loc = info.get("location") if isinstance(info.get("location"), dict) else {}
+    details = loc.get("details") if isinstance(loc.get("details"), dict) else {}
+    display = loc.get("displayInfo") if isinstance(loc.get("displayInfo"), dict) else {}
+
+    def ident(value):
+        # aisle / bay / floor numbers arrive as ints; labels as strings.
+        if value is None:
+            return None
+        value = str(value).strip()
+        return value or None
+
+    out = {
+        "aisle": ident(details.get("aisleNumber")),
+        "aisle_side": ident(details.get("aisleSide")),
+        "bay": ident(details.get("bayNumber")),
+        "bay_alternate": ident(details.get("bayNumberAlternate")),
+        "floor": ident(details.get("floorNumber")),
+        "section": ident(details.get("location")),
+        "location_text": ident(display.get("locationText")),
+    }
+    x, y, z = to_float(details.get("x")), to_float(details.get("y")), to_float(details.get("z"))
+    if x is not None and y is not None:
+        out["map_pin"] = {"x": x, "y": y, "z": z}
+    if not any(v is not None for v in out.values()):
+        return None
+    return out
 
 
 def _warnings(detail, attrs):

@@ -7,7 +7,7 @@ ONE param per input (tripadvisor QueryOrIdField convention, never a sibling
 `url`/`id` pair):
 
     product    a stockcode (888140) OR a woolworths.com.au product link
-    products   comma-separated stockcodes and/or links (max 20)
+    products   comma-separated stockcodes and/or links (max 100)
     category   a category id (1_DEB537E), a slug path (bakery/packaged-bread-bakery)
                OR a woolworths.com.au browse link
     store      a store number (8964) OR a woolworths.com.au store link
@@ -141,6 +141,20 @@ class ProductsSchema(BaseSchema):
     products = ProductListField()
 
 
+class DetailsSchema(ProductSchema):
+    # /products/details — with an optional `store` (number or store link) the
+    # physical in-store aisle + map pin for that store is attached (mobile.py).
+    store = StoreField(required=False, load_default=None)
+    # unpin_images=true: the bare store map + map_pin_pixel/ratio instead of a pinned image
+    unpin_images = Flag(load_default=False)
+
+
+class BulkSchema(ProductsSchema):
+    # /products/bulk — optional `store` adds each product's in-store aisle.
+    store = StoreField(required=False, load_default=None)
+    unpin_images = Flag(load_default=False)
+
+
 class BarcodeSchema(BaseSchema):
     barcode = BarcodeField()
 
@@ -213,6 +227,10 @@ class StoreSearchSchema(BaseSchema):
     location = LocationField()
     division = ChoiceField(DIVISIONS, load_default=DIVISIONS["supermarkets"])
     limit = LimitField(default=10, max_size=50)
+
+
+class StoreMapSchema(BaseSchema):
+    store = StoreField()
 
 
 class StoreSchema(BaseSchema):

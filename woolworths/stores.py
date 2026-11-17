@@ -10,7 +10,28 @@ def search(location, division="SUPERMARKETS", limit=10):
     where, place = shared.locate(location)
     params = {"Max": limit, "Division": division, "Facility": ""}
     params.update(where)
-    body = ui("/StoreLocator/Stores", params) or {}
+    try:
+        body = ui("/StoreLocator/Stores", params) or {}
+    except WoolworthsBadRequest:
+        # 2026-11-06 upstream drift: StoreLocator rejects the joined
+        # "SUPERMARKETS,PETROL,BWS" (division=all) — query each part and merge,
+        # skipping a part the locator no longer serves (BWS).
+        parts, failed = [], False
+        for part in [d for d in str(division).split(",") if d]:
+            try:
+                part_body = ui("/StoreLocator/Stores", dict(params, Division=part)) or {}
+            except WoolworthsBadRequest:
+                failed = True
+                continue
+            parts.extend((part_body.get("Stores") or []) if isinstance(part_body, dict) else [])
+        if failed and not parts:
+            raise
+        seen, stores = set(), []
+        for row in parts:
+            if isinstance(row, dict) and (no := row.get("StoreNo")) and no not in seen:
+                seen.add(no)
+                stores.append(dict(row))
+        body = {"Stores": stores[:limit]}
     rows = [P.store(s) for s in body.get("Stores") or [] if isinstance(s, dict)]
     return {"location": place, "count": len(rows), "stores": rows}
 

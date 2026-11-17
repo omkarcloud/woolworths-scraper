@@ -36,3 +36,33 @@ def woolworths_proxy():
 def woolworths_fallback_proxy():
     """Proxy to switch to after a block (None = keep the current route)."""
     return None
+
+
+# ---- added by the sync: defaults for a direct run ----
+STORE_MAP_PLAN_MAX_PX = None
+WOOLWORTHS_APP_API_KEY = 'ziFxVAagz3kO2H2s3uhLGhhCfPeg0mwQ'
+WOOLWORTHS_GUEST_TOKEN_TTL = 3000
+WOOLWORTHS_MAP_CDN_BASE = None
+WOOLWORTHS_MAP_MAX_PX = None
+WOOLWORTHS_MAP_S3_BUCKET = None
+WOOLWORTHS_MAP_S3_PREFIX = None
+WOOLWORTHS_MAP_S3_REGION = None
+WOOLWORTHS_MOBILE_AISLE_ENABLED = True
+WOOLWORTHS_MOBILE_FALLBACK_PROXY_COUNTRY = None
+WOOLWORTHS_MOBILE_PROXY_COUNTRY = None
+WOOLWORTHS_ORIIENT_API_KEY = '0005a7ac-f8ea-412c-92e1-22219cd5075e'
+WOOLWORTHS_ORIIENT_BUILDINGS_TTL = 21600
+WOOLWORTHS_ORIIENT_TOKEN_TTL = 2700
+WOOLWORTHS_SESSION_MAX_AGE = 1800
+WOOLWORTHS_SESSION_USES = 40
+def gateway_exit(exit=None):
+    return None
+
+
+def woolworths_last_retry_proxy(*args, **kwargs):
+    return None
+
+
+def woolworths_mobile_proxy(fallback=None):
+    return None
+

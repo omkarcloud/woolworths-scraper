@@ -28,7 +28,7 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
 _BARCODE_RE = re.compile(r"^\d{8,14}$")
 _POSTCODE_RE = re.compile(r"^\d{4}$")
 _LATLNG_RE = re.compile(r"^(-?\d{1,3}(?:\.\d+)?)\s*[,; ]\s*(-?\d{1,3}(?:\.\d+)?)$")
-MAX_BULK = 20
+MAX_BULK = 100
 
 
 def _is_url(value):
